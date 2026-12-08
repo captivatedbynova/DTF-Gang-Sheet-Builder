@@ -17,7 +17,7 @@ import UploadPanel from './components/UploadPanel.jsx';
 import { clearAutosave, loadAutosave, saveAutosave } from './lib/autosave.js';
 import { calculateConsumption } from './lib/consumption.js';
 import { getExportStats } from './lib/exportSafety.js';
-import { exportTransparentPng, downloadDataUrl } from './lib/exportImage.js';
+import { exportTransparentPng, downloadBlob } from './lib/exportImage.js';
 import { getBounds, getVisualBox, moveItemBoxTo } from './lib/geometry.js';
 import { calculateAlphaRatio, imageHasTransparency, trimTransparency } from './lib/imageAnalysis.js';
 import { autoPackItemsWithOptions } from './lib/packing.js';
@@ -112,6 +112,8 @@ export default function App() {
   const [darkMode, setDarkMode] = useState(() => localStorage.getItem('dtf-dark-mode') === 'true');
   const [arrangeWarning, setArrangeWarning] = useState('');
   const [status, setStatus] = useState('');
+  const [exportProgress, setExportProgress] = useState(null);
+  const exportingRef = useRef(false);
   const [historyVersion, setHistoryVersion] = useState(0);
   const historyRef = useRef([]);
   const redoRef = useRef([]);
@@ -542,65 +544,53 @@ export default function App() {
     setArrangeWarning(`Designs arranged across ${pages.length} sheets. ${totalUtilization}.`);
   };
 
-  const runExport = (callback) => {
+  const runExport = async (callback) => {
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    setExportProgress('Preparing your gang sheet…');
+    setSelectedIds([]);
     try {
-      callback();
-      setStatus('Your gang sheet has been downloaded successfully!');
+      // Preserve a recovery point before starting a potentially large export.
+      try { await saveAutosave(makeProjectPayload()); } catch { /* export can still proceed */ }
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      await callback();
     } catch (error) {
-      setStatus(`Export failed: ${error.message}`);
+      setStatus(`Export failed: ${error.message} Your design is still in the editor. Save your project before trying again.`);
+    } finally {
+      exportingRef.current = false;
+      setExportProgress(null);
     }
   };
 
-  const exportPng = () => {
+  const exportPng = () => runExport(async () => {
     const stage = stageRef.current;
-    if (!stage) return;
-    setSelectedIds([]);
-    requestAnimationFrame(() => {
-      runExport(() => {
-        const dataUrl = exportTransparentPng(stage, sheet, {
-          includeGuides: guideSettings.exportGuides,
-          includeDpiMetadata: true,
-        });
-        downloadDataUrl(dataUrl, 'dtf-gang-sheet.png');
-      });
+    if (!stage) throw new Error('Editor not ready.');
+    const blob = await exportTransparentPng(stage, sheet, {
+      includeGuides: guideSettings.exportGuides,
+      onProgress: percent => setExportProgress(`Exporting PNG… ${percent}%`),
     });
-  };
+    downloadBlob(blob, 'dtf-gang-sheet.png');
+    setStatus('Your gang sheet PNG is ready. Check your downloads.');
+  });
 
-  const exportAllPng = async () => {
-    const stage = stageRef.current;
-    if (!stage || sheets.length < 2) return;
-    setSelectedIds([]);
-
+  const exportAllPng = () => runExport(async () => {
     const previousActiveSheetId = activeSheetId;
-
-    for (let i = 0; i < sheets.length; i++) {
-      const s = sheets[i];
-      // Switch to this sheet and wait for canvas re-render
-      setActiveSheetId(s.id);
-      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-
-      runExport(() => {
-        const sSheet = {
-          ...s,
-          widthPx: cmToPx(s.widthCm, s.dpi),
-          heightPx: cmToPx(s.heightCm, s.dpi),
-        };
-        const dataUrl = exportTransparentPng(stage, sSheet, {
+    try {
+      for (let i = 0; i < sheets.length; i++) {
+        const s = sheets[i];
+        setActiveSheetId(s.id);
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const sSheet = { ...s, widthPx: cmToPx(s.widthCm, s.dpi), heightPx: cmToPx(s.heightCm, s.dpi) };
+        const blob = await exportTransparentPng(stageRef.current, sSheet, {
           includeGuides: guideSettings.exportGuides,
-          includeDpiMetadata: true,
+          onProgress: percent => setExportProgress(`Sheet ${i + 1} of ${sheets.length}… ${percent}%`),
         });
-        const safeName = (s.name || `sheet-${i + 1}`).replace(/[^a-zA-Z0-9äöüÄÖÜß_-]/g, '-');
-        downloadDataUrl(dataUrl, `${safeName}.png`);
-      });
-
-      // Small delay between downloads so the browser doesn't block them
-      await new Promise((resolve) => setTimeout(resolve, 300));
-    }
-
-    // Restore original active sheet
-    setActiveSheetId(previousActiveSheetId);
-    setStatus(`${sheets.length} sheets exported as PNG.`);
-  };
+        downloadBlob(blob, `${safeFileName(s.name || `sheet-${i + 1}`)}.png`);
+        await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      setStatus(`${sheets.length} PNGs prepared. Check your downloads and allow multiple downloads if prompted.`);
+    } finally { setActiveSheetId(previousActiveSheetId); }
+  });
 
   const makeProjectPayload = () =>
     createProjectPayload(sheets, activeSheetId, items, {
@@ -670,7 +660,7 @@ export default function App() {
     downloadProjectJson(makeProjectPayload());
   };
 
-  const exportZip = async () => {
+  const exportZip = () => runExport(async () => {
     const stage = stageRef.current;
     if (!stage) return;
     setSelectedIds([]);
@@ -690,16 +680,18 @@ export default function App() {
           widthPx: cmToPx(currentSheet.widthCm, currentSheet.dpi),
           heightPx: cmToPx(currentSheet.heightCm, currentSheet.dpi),
         };
-        const dataUrl = exportTransparentPng(stage, exportSheet, {
+        const blob = await exportTransparentPng(stage, exportSheet, {
           includeGuides: guideSettings.exportGuides,
           includeDpiMetadata: true,
+          onProgress: percent => setExportProgress(`ZIP sheet ${index + 1} of ${sheets.length}… ${percent}%`),
         });
         pngEntries.push({
           filename: `${String(index + 1).padStart(2, '0')}-${safeFileName(currentSheet.name || `sheet-${index + 1}`)}.png`,
-          dataUrl,
+          blob,
         });
       }
 
+      setExportProgress("Packaging ZIP…");
       await exportProjectZip({
         pngEntries,
         project: makeProjectPayload(),
@@ -711,7 +703,7 @@ export default function App() {
     } finally {
       setActiveSheetId(previousActiveSheetId);
     }
-  };
+  });
 
   const applyProject = async (project) => {
     // Multi-sheet: neue Projekte haben sheets[], alte Projekte nutzen sheetSettings (Legacy-Fallback)
@@ -846,7 +838,7 @@ export default function App() {
     );
   };
 
-  useEffectForKeys({ deleteSelected: () => deleteItem(), undo, redo });
+  useEffectForKeys({ deleteSelected: () => { if (!exportingRef.current) deleteItem(); }, undo: () => { if (!exportingRef.current) undo(); }, redo: () => { if (!exportingRef.current) redo(); } });
 
   useEffect(() => {
     localStorage.setItem('dtf-dark-mode', String(darkMode));
@@ -855,6 +847,7 @@ export default function App() {
 
   useEffect(() => {
     const handler = (event) => {
+      if (exportingRef.current) return;
       const files = Array.from(event.clipboardData?.files || []).filter((file) => file.type === 'image/png');
       if (files.length) addImageItems(files);
     };
@@ -995,6 +988,14 @@ export default function App() {
   </section>
 </div>
 
+      {exportProgress !== null && (
+        <div role="status" aria-live="polite" style={{position:'fixed', inset:0, zIndex:9999, background:'rgba(0,0,0,.55)', display:'grid', placeItems:'center'}}>
+          <div style={{background:'#fff', color:'#222', padding:24, borderRadius:12, textAlign:'center', maxWidth:340}}>
+            <strong>{exportProgress}</strong>
+            <p>Keep this tab open. Your PNG is being generated at the selected print resolution.</p>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
