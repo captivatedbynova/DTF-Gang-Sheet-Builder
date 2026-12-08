@@ -1,19 +1,15 @@
 import { exportTransparentPng } from './exportImage.js';
 
-function dataUrlToBase64(dataUrl) {
-  return dataUrl.split(',')[1] || '';
-}
-
 export async function exportProjectZip({ stage, sheet, project, summary, includeGuides, pngEntries }) {
   const JSZip = (await import('jszip')).default;
   const zip = new JSZip();
   const entries = pngEntries?.length
     ? pngEntries
-    : [{ filename: 'gang-sheet.png', dataUrl: exportTransparentPng(stage, sheet, { includeGuides }) }];
+    : [{ filename: 'gang-sheet.png', blob: await exportTransparentPng(stage, sheet, { includeGuides }) }];
 
   entries.forEach((entry, index) => {
     const filename = entry.filename || `gang-sheet-${index + 1}.png`;
-    zip.file(filename, dataUrlToBase64(entry.dataUrl), { base64: true });
+    zip.file(filename, entry.blob);
   });
 
   zip.file('project.json', JSON.stringify(project, null, 2));
